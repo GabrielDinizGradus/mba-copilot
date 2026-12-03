@@ -190,6 +190,9 @@ async function checkVercel() {
     const absent = REQUIRED_ENV_NAMES.filter((name) => !names.has(name));
     if (absent.length === 0) ok('Your keys are on Vercel');
     else fail('Your keys are on Vercel', `Vercel is missing: ${absent.join(', ')}. Run "npm run keys" and press Save, then redeploy.`);
+    // Optional: "Sync from Canvas" needs the Canvas token on Vercel too.
+    if (names.has('CANVAS_API_TOKEN')) ok('Canvas sync is set up (optional)');
+    else skip('Canvas sync (optional)', 'not set up: add a Canvas token on the key page (npm run keys) to use “Sync from Canvas”');
   }
 
   const stores = await vercelJson(['blob', 'list-stores', '--json'], target.scope);

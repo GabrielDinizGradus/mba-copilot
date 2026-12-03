@@ -122,6 +122,12 @@ class Config:
     # app's Settings (ChatSettings below; defaults in app/types.ts).
     RETRIEVAL_TOP_K = 20
 
+    # Canvas (optional): the student's own access token, for "Sync from Canvas".
+    CANVAS_API_TOKEN = os.environ.get("CANVAS_API_TOKEN")
+    CANVAS_BASE_URL = os.environ.get("CANVAS_BASE_URL", "https://courseworks2.columbia.edu")
+    # The biggest Canvas file the sync downloads (a slide deck with video can be huge).
+    CANVAS_MAX_FILE_BYTES = 250 * 1024 * 1024
+
 
 config = Config()
 
@@ -286,6 +292,21 @@ def _extract_docx_text(content: bytes) -> str:
     return "\n".join(parts).strip()
 
 
+def _ppsx_to_pptx(content: bytes) -> bytes:
+    """Return a .ppsx slide show as a .pptx: the same file with its main content type swapped."""
+    import zipfile
+
+    src = zipfile.ZipFile(io.BytesIO(content))
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as dst:
+        for item in src.infolist():
+            data = src.read(item.filename)
+            if item.filename == "[Content_Types].xml":
+                data = data.replace(b"slideshow.main+xml", b"presentation.main+xml")
+            dst.writestr(item, data)
+    return out.getvalue()
+
+
 def _extract_pptx_text(content: bytes) -> str:
     """Extract text from PPTX file."""
     prs = Presentation(io.BytesIO(content))
@@ -346,6 +367,8 @@ def extract_structured_chunks(file: UploadFile) -> list[dict[str, Any]]:
     # Extract text based on file type
     if filename.endswith(".pptx"):
         text = _extract_pptx_text(content)
+    elif filename.endswith(".ppsx"):
+        text = _extract_pptx_text(_ppsx_to_pptx(content))
     elif filename.endswith(".csv"):
         # For CSV, just treat as plain text for now
         # TODO: Revisit row-based chunking with batching when we have more time
@@ -1222,6 +1245,267 @@ async def embed_batch(request: dict[str, Any]) -> dict[str, Any]:
     except Exception as e:
         logger.exception("Error embedding batch")
         raise HTTPException(status_code=500, detail="Failed to embed the batch.") from e
+
+
+# =============================================================================
+# Canvas sync (optional)
+# =============================================================================
+#
+# With the student's own Canvas access token (CANVAS_API_TOKEN, entered on the key page),
+# the site lists their courses and course files and imports the ones they pick. The token
+# stays on the server: the browser only sees course names, folder paths and file names.
+# Every Canvas request goes to CANVAS_BASE_URL, built from integer IDs, never from a URL
+# the browser sends.
+
+CANVAS_FILE_TYPES = (".pdf", ".pptx", ".ppsx", ".docx", ".txt", ".md", ".csv")
+_TERM_SEASONS = {"spring": "Spring", "summer": "Summer", "fall": "Fall", "winter": "Winter"}
+
+
+def canvas_base_url() -> str | None:
+    """The Canvas address, or None when it isn't an https URL (then sync stays off)."""
+    parsed = urlparse((config.CANVAS_BASE_URL or "").strip())
+    if parsed.scheme != "https" or not parsed.hostname:
+        return None
+    return f"https://{parsed.netloc}"
+
+
+def canvas_configured() -> bool:
+    """True when a Canvas token and a valid Canvas address are set."""
+    return bool(config.CANVAS_API_TOKEN) and canvas_base_url() is not None
+
+
+def short_term(term_name: str | None) -> str | None:
+    """'Fall 2026' -> 'Fall 26'; None for terms without a season and year ('Default Term')."""
+    match = re.search(r"(spring|summer|fall|winter)\s+(?:20)?(\d{2})\b", term_name or "", re.I)
+    if not match:
+        return None
+    return f"{_TERM_SEASONS[match.group(1).lower()]} {match.group(2)}"
+
+
+def clean_course_name(name: str) -> str:
+    """A course's name without its section code, instructor and term tag.
+
+    'DROMB8162_001_2026_3 - AI Deployment: From Feasibility to ROI' becomes
+    'AI Deployment: From Feasibility to ROI'; 'Marketing (Kristen Lane) SP2026' becomes
+    'Marketing'. A parenthesis that names a term length, like '(Half-Term)', stays.
+    """
+    cleaned = re.sub(r"^[A-Z]{3,}\d{3,}\S*\s*-\s*", "", name.strip())
+    cleaned = re.sub(r"\s+(SP|SU|FA|WI)\d{4}\s*$", "", cleaned)
+    cleaned = re.sub(r"\s*\((?![^)]*term)[^)]*\)\s*$", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+(SP|SU|FA|WI)\d{4}\s*$", "", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip(" -") or name.strip()
+
+
+def suggested_folder(course_name: str, term_name: str | None) -> str:
+    """The copilot folder a course's files go to by default: 'Fall 26 - Negotiations'."""
+    name = clean_course_name(course_name).replace("/", "-")
+    term = short_term(term_name)
+    return f"{term} - {name}" if term else name
+
+
+def _canvas_next_link(link_header: str | None) -> str | None:
+    """The rel="next" page from a Canvas Link header, if it stays on the Canvas host."""
+    base = canvas_base_url()
+    for part in (link_header or "").split(","):
+        if 'rel="next"' in part:
+            url = part[part.find("<") + 1 : part.find(">")]
+            if base and url.startswith(base + "/"):
+                return url
+    return None
+
+
+def _canvas_auth() -> tuple[str, dict[str, str]]:
+    """The Canvas address and the token header, or a 400 when Canvas isn't set up."""
+    base = canvas_base_url()
+    if not config.CANVAS_API_TOKEN or base is None:
+        raise HTTPException(status_code=400, detail="Canvas isn't connected yet.")
+    return base, {"Authorization": f"Bearer {config.CANVAS_API_TOKEN}"}
+
+
+async def canvas_get_all(path: str) -> list[dict[str, Any]]:
+    """GET every page of a Canvas API list (``path`` starts with /api/v1/)."""
+    import httpx
+
+    base, headers = _canvas_auth()
+    url: str | None = f"{base}{path}"
+    items: list[dict[str, Any]] = []
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        while url:
+            resp = await client.get(url, headers=headers)
+            if resp.status_code == 401:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Canvas refused your token. Make a new one in Canvas and save it "
+                    "on the key page (npm run keys).",
+                )
+            if resp.status_code in (403, 404):
+                return items
+            resp.raise_for_status()
+            page = resp.json()
+            if not isinstance(page, list):
+                break
+            items.extend(page)
+            url = _canvas_next_link(resp.headers.get("link"))
+    return items
+
+
+async def canvas_download(file_id: int) -> bytes:
+    """Download one Canvas file with the token."""
+    import httpx
+
+    base, headers = _canvas_auth()
+    # httpx drops the Authorization header when a redirect leaves the Canvas host, so the
+    # token never reaches the file store the download link points to.
+    async with httpx.AsyncClient(timeout=240.0, follow_redirects=True) as client:
+        meta = await client.get(f"{base}/api/v1/files/{int(file_id)}", headers=headers)
+        if meta.status_code in (401, 403, 404):
+            raise HTTPException(status_code=404, detail="Canvas didn't let us open that file.")
+        meta.raise_for_status()
+        info = meta.json()
+        if int(info.get("size") or 0) > config.CANVAS_MAX_FILE_BYTES:
+            raise HTTPException(status_code=413, detail="That file is too big to import.")
+        # The file's own download link (it carries a verifier) when it is on the Canvas host.
+        link = str(info.get("url") or "")
+        if not link.startswith(base + "/"):
+            link = f"{base}/files/{int(file_id)}/download?download_frd=1"
+        resp = await client.get(link, headers=headers)
+        resp.raise_for_status()
+        return resp.content
+
+
+@app.get("/canvas/status")
+async def canvas_status() -> dict[str, Any]:
+    """Whether Canvas sync is set up, and which Canvas it talks to (never the token)."""
+    return {"configured": canvas_configured(), "base_url": canvas_base_url()}
+
+
+@app.get("/canvas/defaults")
+async def canvas_defaults() -> dict[str, Any]:
+    """The sync choices saved on the server (CANVAS_SYNC_DEFAULTS), so a new browser starts set up.
+
+    A JSON object keyed by Canvas course ID: ``{"dest": folder, "folders": [...], "skip":
+    [file IDs], "known": [every folder at the time]}``. Malformed values are ignored rather than breaking the sync window.
+    """
+    try:
+        raw = json.loads(os.environ.get("CANVAS_SYNC_DEFAULTS") or "{}")
+    except ValueError:
+        logger.warning("CANVAS_SYNC_DEFAULTS is not valid JSON; ignoring it")
+        return {"choices": {}}
+    choices: dict[str, Any] = {}
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            if not (str(key).isdigit() and isinstance(value, dict)):
+                continue
+            dest, folders = value.get("dest"), value.get("folders")
+            if not isinstance(dest, str) or not isinstance(folders, list):
+                continue
+            skip = [n for n in value.get("skip") or [] if isinstance(n, int)]
+            choices[str(key)] = {
+                "dest": dest,
+                "folders": [f for f in folders if isinstance(f, str)],
+                "skip": skip,
+            }
+            known = value.get("known")
+            if isinstance(known, list):
+                choices[str(key)]["known"] = [f for f in known if isinstance(f, str)]
+    return {"choices": choices}
+
+
+@app.get("/canvas/courses")
+async def canvas_courses() -> dict[str, Any]:
+    """The student's Canvas courses, newest term first, each with a suggested folder."""
+    try:
+        courses = await canvas_get_all(
+            "/api/v1/courses?per_page=100&include[]=term&state[]=available&state[]=completed"
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("Error listing Canvas courses")
+        raise HTTPException(status_code=502, detail="Couldn't reach Canvas. Try again.") from e
+    out = []
+    for c in courses:
+        if not isinstance(c, dict) or not c.get("id") or not c.get("name"):
+            continue
+        term = c.get("term") or {}
+        out.append(
+            {
+                "id": int(c["id"]),
+                "name": str(c["name"]),
+                "term": term.get("name"),
+                "start": term.get("start_at") or c.get("start_at") or "",
+                "suggested_folder": suggested_folder(str(c["name"]), term.get("name")),
+            }
+        )
+    # Courses of a real term (Fall 2026…) first, newest first; admin sites after them.
+    out.sort(key=lambda c: (short_term(c["term"]) is not None, c["start"], c["name"]), reverse=True)
+    return {"courses": out}
+
+
+@app.get("/canvas/courses/{course_id}/files")
+async def canvas_course_files(course_id: int) -> dict[str, Any]:
+    """The course's files the copilot can read, each with its Canvas folder path."""
+    try:
+        folders = await canvas_get_all(f"/api/v1/courses/{int(course_id)}/folders?per_page=100")
+        files = await canvas_get_all(f"/api/v1/courses/{int(course_id)}/files?per_page=100")
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("Error listing Canvas files")
+        raise HTTPException(status_code=502, detail="Couldn't reach Canvas. Try again.") from e
+    paths = {
+        f.get("id"): re.sub(r"^course files/?", "", str(f.get("full_name") or "")) or "(top level)"
+        for f in folders
+    }
+    out = []
+    for f in files:
+        name = str(f.get("display_name") or "")
+        if not name.lower().endswith(CANVAS_FILE_TYPES) or f.get("locked_for_user"):
+            continue
+        out.append(
+            {
+                "id": int(f["id"]),
+                "name": name,
+                "folder": paths.get(f.get("folder_id"), "(top level)"),
+                "size": int(f.get("size") or 0),
+                "updated_at": f.get("updated_at") or f.get("created_at") or "",
+            }
+        )
+    out.sort(key=lambda f: (f["folder"], f["name"]))
+    return {"files": out}
+
+
+class CanvasImportRequest(BaseModel):
+    """One Canvas file to import, and the copilot path to store it at."""
+
+    file_id: int
+    filename: str
+    replace_ids: list[str] = []
+
+
+@app.post("/canvas/import")
+async def canvas_import(request: CanvasImportRequest) -> dict[str, Any]:
+    """Phase 1 of a Canvas import: download the file and parse it into chunks.
+
+    Returns the same shape as ``/extract``; the browser then embeds the chunks in
+    batches with ``/embed-batch``, exactly like an upload.
+    """
+    try:
+        path = clean_document_path(request.filename)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail="That file name can't be used.") from e
+    if not path.lower().endswith(CANVAS_FILE_TYPES):
+        raise HTTPException(status_code=400, detail="The copilot can't read this type of file.")
+    replace_ids = _check_replace_ids(request.replace_ids)
+    try:
+        content = await canvas_download(request.file_id)
+        file_obj = _make_file_obj(content, path.rsplit("/", 1)[-1])
+        return await _extract_and_dedupe(file_obj, path, replace_ids=replace_ids)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("Error importing a Canvas file")
+        raise HTTPException(status_code=500, detail="Failed to import the file from Canvas.") from e
 
 
 @app.get("/health")

@@ -13,6 +13,12 @@ export const REQUIRED_ENV_NAMES = [
 ];
 
 /**
+ * Variables only some students set: the Canvas token and address for "Sync from Canvas".
+ * Pushed when filled in, never reported missing.
+ */
+export const OPTIONAL_ENV_NAMES = ['CANVAS_API_TOKEN', 'CANVAS_BASE_URL'];
+
+/**
  * Variables whose `.env.example` value is a dummy. OPENAI_BASE_URL and
  * PINECONE_INDEX are excluded: their example values are real defaults.
  */
@@ -48,8 +54,9 @@ function examplePlaceholderValues(exampleText) {
 }
 
 /**
- * Decide what can be pushed: the required values, which are missing, and
- * which still hold the `.env.example` placeholder.
+ * Decide what can be pushed: the required values (plus any optional ones filled
+ * in), which required ones are missing, and which still hold the `.env.example`
+ * placeholder.
  *
  * @param {string} envText - contents of the student's `.env`
  * @param {string} exampleText - contents of `.env.example`
@@ -66,6 +73,12 @@ export function planEnvPush(envText, exampleText) {
     const value = parsed[name];
     if (value === undefined || value === '') missing.push(name);
     else values[name] = value;
+  }
+
+  // Optional values go along when filled in with something other than the template's dummy.
+  for (const name of OPTIONAL_ENV_NAMES) {
+    const value = parsed[name];
+    if (value && !(example.get(name)?.has(value) ?? false)) values[name] = value;
   }
 
   const placeholders = PLACEHOLDER_CHECKED_NAMES.filter(

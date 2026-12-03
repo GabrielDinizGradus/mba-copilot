@@ -420,4 +420,70 @@ export function formatReport(checks) {
   return lines.join('\n');
 }
 
+/** The Canvas a Columbia student uses; any other https Canvas address works too. */
+export const DEFAULT_CANVAS_URL = 'https://courseworks2.columbia.edu';
+
+/**
+ * Check the optional Canvas boxes on the key page. Both may stay blank: Canvas sync is
+ * optional. Returns plain-English messages keyed by field, like validateForm.
+ *
+ * @param {{ canvasToken?: string, canvasUrl?: string }} form
+ * @returns {Record<string, string>}
+ */
+export function validateCanvas(form) {
+  const errors = {};
+  const token = (form.canvasToken ?? '').trim();
+  if (token !== '') {
+    if (/\s/.test(token)) errors.canvasToken = 'Your Canvas token has a space or line break in it. Copy it again.';
+    else if (token.length < 20) errors.canvasToken = "That doesn't look like a Canvas token. Copy it again.";
+  }
+  const url = (form.canvasUrl ?? '').trim();
+  if (url !== '' && canvasOrigin(url) === null) {
+    errors.canvasUrl = 'Use your Canvas address starting with https://, for example https://courseworks2.columbia.edu';
+  }
+  return errors;
+}
+
+/**
+ * The https origin of a Canvas address ("https://courseworks2.columbia.edu/courses" →
+ * "https://courseworks2.columbia.edu"), or null when it isn't an https address.
+ *
+ * @param {string} url
+ * @returns {string | null}
+ */
+export function canvasOrigin(url) {
+  try {
+    const parsed = new URL(url.trim());
+    return parsed.protocol === 'https:' && parsed.hostname ? parsed.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Check a Canvas token by asking Canvas who it belongs to. Never returns the token.
+ *
+ * @param {string} origin - from canvasOrigin
+ * @param {string} token
+ * @param {{ fetch?: typeof fetch }} [options]
+ * @returns {Promise<{ ok: boolean, problem?: string }>}
+ */
+export async function checkCanvasToken(origin, token, options = {}) {
+  const doFetch = options.fetch ?? fetch;
+  let response;
+  try {
+    response = await doFetch(`${origin}/api/v1/users/self`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch (error) {
+    return { ok: false, problem: `Couldn't reach Canvas (${error?.name ?? 'network error'}). Check the Canvas address and your internet connection.` };
+  }
+  if (response.ok) return { ok: true };
+  if (response.status === 401) {
+    return { ok: false, problem: 'Canvas refused this token. In Canvas, open Account → Settings, click + New Access Token, and paste the new token.' };
+  }
+  return { ok: false, problem: `Canvas answered with an error (HTTP ${response.status}). Check the Canvas address.` };
+}
+
 export { REQUIRED_ENV_NAMES };

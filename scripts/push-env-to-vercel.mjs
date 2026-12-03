@@ -8,7 +8,7 @@
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
-import { planEnvPush, redact, REQUIRED_ENV_NAMES, vercelEnvAddArgs } from './env-push-lib.mjs';
+import { planEnvPush, redact, vercelEnvAddArgs } from './env-push-lib.mjs';
 
 const VALID_ENVIRONMENTS = new Set(['production', 'preview', 'development']);
 
@@ -64,8 +64,10 @@ function pushOne(name) {
   });
 }
 
+// The required names, then any optional ones (the Canvas token) that are filled in.
+const names = Object.keys(values);
 let failed = 0;
-for (const name of REQUIRED_ENV_NAMES) {
+for (const name of names) {
   const { ok, output } = await pushOne(name);
   if (ok) {
     console.log(`✓ ${name}`);
@@ -77,7 +79,7 @@ for (const name of REQUIRED_ENV_NAMES) {
 
 console.log(
   failed === 0
-    ? `Pushed ${REQUIRED_ENV_NAMES.length} variables to: ${environments.join(', ')}.`
+    ? `Pushed ${names.length} variables to: ${environments.join(', ')}.`
     : `${failed} variable(s) failed — see above.`,
 );
 process.exit(failed === 0 ? 0 : 1);

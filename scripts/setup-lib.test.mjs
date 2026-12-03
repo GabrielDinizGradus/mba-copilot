@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { parseEnv } from 'node:util';
 import {
   BASE_URLS,
+  canvasOrigin,
   checkAiKey,
+  checkCanvasToken,
   classifySite,
   createIndexBody,
   ensureIndex,
@@ -15,6 +17,7 @@ import {
   parseStoreAccess,
   savedNames,
   storesForProject,
+  validateCanvas,
   validateForm,
 } from './setup-lib.mjs';
 
@@ -288,4 +291,34 @@ test('formatReport prints one line per check and a plain summary', () => {
   assert.match(report, /^– Vercel: not linked yet$/m);
   assert.match(report, /^✗ Pinecone index\n {4}→ Delete it and save again\.$/m);
   assert.match(report, /1 problem/);
+});
+
+test('validateCanvas accepts blanks (Canvas is optional) and a real-looking token', () => {
+  assert.deepEqual(validateCanvas({}), {});
+  assert.deepEqual(validateCanvas({ canvasToken: '1234~' + 'a'.repeat(40), canvasUrl: 'https://courseworks2.columbia.edu' }), {});
+});
+
+test('validateCanvas rejects pasted spaces, short tokens and non-https addresses', () => {
+  assert.ok(validateCanvas({ canvasToken: 'abc def ghi jkl mno pqr' }).canvasToken);
+  assert.ok(validateCanvas({ canvasToken: 'short' }).canvasToken);
+  assert.ok(validateCanvas({ canvasUrl: 'http://canvas.example.edu' }).canvasUrl);
+  assert.ok(validateCanvas({ canvasUrl: 'not a url' }).canvasUrl);
+});
+
+test('canvasOrigin keeps only the https origin', () => {
+  assert.equal(canvasOrigin('https://courseworks2.columbia.edu/courses/1'), 'https://courseworks2.columbia.edu');
+  assert.equal(canvasOrigin('http://x.edu'), null);
+});
+
+test('checkCanvasToken sends the token as a header and explains a refusal', async () => {
+  let seen;
+  const fakeOk = async (url, init) => {
+    seen = { url, auth: init.headers.Authorization };
+    return { ok: true, status: 200 };
+  };
+  assert.deepEqual(await checkCanvasToken('https://c.edu', 'tok', { fetch: fakeOk }), { ok: true });
+  assert.deepEqual(seen, { url: 'https://c.edu/api/v1/users/self', auth: 'Bearer tok' });
+  const refused = await checkCanvasToken('https://c.edu', 'tok', { fetch: async () => ({ ok: false, status: 401 }) });
+  assert.equal(refused.ok, false);
+  assert.ok(!refused.problem.includes('tok '));
 });

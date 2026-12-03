@@ -5,6 +5,7 @@ import {
   ChevronRight,
   FileText,
   FolderUp,
+  GraduationCap,
   Menu,
   MessageSquarePlus,
   Send,
@@ -20,6 +21,9 @@ import DocumentTree from './components/DocumentTree';
 import PasswordGate from './components/PasswordGate';
 import SetupDiagnostics from './components/SetupDiagnostics';
 import SettingsModal, { loadSettings } from './components/SettingsModal';
+import ThemeToggle from './components/ThemeToggle';
+import CanvasSyncModal from './components/CanvasSyncModal';
+import type { PlannedImport } from '@/lib/canvas';
 import type {
   ChatResponse,
   ChatSettings,
@@ -139,6 +143,7 @@ export default function Home() {
   const [isResizing, setIsResizing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [canvasOpen, setCanvasOpen] = useState(false);
   const [diagnostics, setDiagnostics] = useState<DiagnosticsResult | null>(null);
   const [settings, setSettings] = useState<ChatSettings>(DEFAULT_SETTINGS);
   const [expandedSources, setExpandedSources] = useState<Set<number>>(new Set());
@@ -318,7 +323,7 @@ export default function Home() {
     setError(null);
     setUploadError(null);
 
-    const supportedExtensions = ['.pdf', '.docx', '.pptx', '.txt', '.md', '.csv'];
+    const supportedExtensions = ['.pdf', '.docx', '.pptx', '.ppsx', '.txt', '.md', '.csv'];
     const validFiles = files.filter((f) =>
       supportedExtensions.some((ext) => f.name.toLowerCase().endsWith(ext))
     );
@@ -522,6 +527,62 @@ export default function Home() {
     setTimeout(() => setUploadStatus(null), 3000);
   }, []);
 
+  // "Sync from Canvas": the server downloads each picked file from Canvas and parses it;
+  // the browser then indexes it in batches, exactly like an upload.
+  const importFromCanvas = useCallback(async (items: PlannedImport[]) => {
+    if (items.length === 0) return;
+    if (treeWorkRef.current) {
+      setError("A change to your documents is still running. Sync again once it's done.");
+      return;
+    }
+    setIsUploading(true);
+    setError(null);
+    setUploadError(null);
+    let successCount = 0;
+    let failCount = 0;
+    let firstFailure: { filename: string; message: string } | null = null;
+    for (const [i, { file, path }] of items.entries()) {
+      const displayName = `Canvas (${i + 1}/${items.length}) ${file.name}`;
+      try {
+        setUploadStatus(`Downloading ${displayName}... Do not refresh the page.`);
+        const replaceIds = replaceIdsFor(documentsRef.current, path);
+        const res = await fetch('/api/backend/canvas/import', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ file_id: file.id, filename: path, replace_ids: replaceIds }),
+        });
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          throw new Error(errData.detail || errData.error || 'Import failed');
+        }
+        const extracted: ExtractResponse = await res.json();
+        await embedOrDiscard(
+          () => embedInBatches(extracted, displayName, setUploadStatus),
+          () => discardDocument(extracted.document_id),
+        );
+        const newDoc: Document = {
+          id: extracted.document_id,
+          filename: extracted.filename,
+          chunks: extracted.total_chunks,
+          uploaded_at: new Date().toISOString(),
+        };
+        documentsRef.current = withUploadedDocument(documentsRef.current, newDoc, replaceIds);
+        setDocuments((prev) => withUploadedDocument(prev, newDoc, replaceIds));
+        setSelectedDocIds((prev) => (prev.includes(newDoc.id) ? prev : [...prev, newDoc.id]));
+        successCount++;
+      } catch (err) {
+        console.error(`Failed to import ${file.name} from Canvas:`, err);
+        failCount++;
+        firstFailure ??= { filename: file.name, message: err instanceof Error ? err.message : String(err) };
+      }
+    }
+    const summary = summarizeUploads({ successCount, failCount, folderName: null, firstFailure });
+    setUploadStatus(summary.status);
+    setUploadError(summary.error);
+    setIsUploading(false);
+    setTimeout(() => setUploadStatus(null), 5000);
+  }, []);
+
   const onDrop = useCallback(async (acceptedFiles: File[], _fileRejections: unknown, event: DropEvent) => {
     // Try to extract folder structure from drag event
     const items = (event as DragEvent).dataTransfer?.items;
@@ -586,6 +647,7 @@ export default function Home() {
       'application/pdf': ['.pdf'],
       'application/vnd.openxmlformats-officedocument.wordprocessingml.document': ['.docx'],
       'application/vnd.openxmlformats-officedocument.presentationml.presentation': ['.pptx'],
+      'application/vnd.openxmlformats-officedocument.presentationml.slideshow': ['.ppsx'],
       'text/plain': ['.txt'],
       'text/markdown': ['.md'],
       'text/csv': ['.csv'],
@@ -746,6 +808,16 @@ export default function Home() {
           onSave={setSettings}
         />
 
+        {/* Sync from Canvas */}
+        <CanvasSyncModal
+          isOpen={canvasOpen}
+          onClose={() => setCanvasOpen(false)}
+          documents={documents}
+          folders={folders}
+          busy={uploadsOff}
+          onImport={importFromCanvas}
+        />
+
         {/* Sidebar */}
         <aside
           className="bg-white border-r border-slate-200 flex flex-col overflow-hidden flex-shrink-0 relative"
@@ -777,7 +849,7 @@ export default function Home() {
               <p className="text-sm text-slate-600">
                 {isDragActive ? 'Drop files here' : 'Drag & drop files'}
               </p>
-              <p className="text-xs text-slate-400 mt-1">PDF, DOCX, PPTX, TXT, MD, CSV</p>
+              <p className="text-xs text-slate-400 mt-1">PDF, DOCX, PPTX, PPSX, TXT, MD, CSV</p>
             </div>
 
             {/* Folder Upload Button */}
@@ -796,6 +868,14 @@ export default function Home() {
             >
               <FolderUp className="w-4 h-4" />
               Upload Folder
+            </button>
+            <button
+              onClick={() => setCanvasOpen(true)}
+              disabled={uploadsOff}
+              className="w-full mt-1 flex items-center justify-center gap-2 px-3 py-2 text-sm text-columbia-700 hover:bg-columbia-50 rounded-lg transition-colors disabled:opacity-50"
+            >
+              <GraduationCap className="w-4 h-4" />
+              Sync from Canvas
             </button>
 
             {uploadStatus && (
@@ -906,6 +986,7 @@ export default function Home() {
             >
               <MessageSquarePlus className="w-5 h-5 text-slate-600" />
             </button>
+            <ThemeToggle />
             <button
               onClick={() => setSettingsOpen(true)}
               className="p-2 hover:bg-slate-100 rounded-lg transition-colors"

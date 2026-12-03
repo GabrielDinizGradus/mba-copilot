@@ -19,7 +19,10 @@ import { parseArgs, parseEnv } from 'node:util';
 import { redact } from './env-push-lib.mjs';
 import {
   BASE_URLS,
+  canvasOrigin,
   checkAiKey,
+  checkCanvasToken,
+  DEFAULT_CANVAS_URL,
   DEFAULT_INDEX,
   ensureIndex,
   formatReport,
@@ -28,6 +31,7 @@ import {
   mergeEnvText,
   needsAuthSecret,
   savedNames,
+  validateCanvas,
   validateForm,
 } from './setup-lib.mjs';
 
@@ -59,12 +63,12 @@ function pushToVercel() {
 /**
  * Validate the form, write .env, and run every check.
  *
- * @param {{ provider: string, aiKey: string, pineconeKey: string, password: string }} form
+ * @param {{ provider: string, aiKey: string, pineconeKey: string, password: string, canvasToken: string, canvasUrl: string }} form
  */
 async function save(form) {
   const envText = readEnv();
   const saved = savedNames(envText, exampleText);
-  const errors = validateForm(form, saved, exampleText);
+  const errors = { ...validateForm(form, saved, exampleText), ...validateCanvas(form) };
   if (Object.keys(errors).length > 0) return { errors };
 
   const updates = { OPENAI_BASE_URL: BASE_URLS[form.provider] };
@@ -73,11 +77,16 @@ async function save(form) {
   if (form.password) updates.AUTH_PASSWORD = form.password;
   if (needsAuthSecret(envText, exampleText)) updates.AUTH_SECRET = randomBytes(32).toString('base64url');
   if (!parseEnv(envText).PINECONE_INDEX) updates.PINECONE_INDEX = DEFAULT_INDEX;
+  // Canvas is optional: saved only when the student fills it in.
+  if (form.canvasToken.trim()) updates.CANVAS_API_TOKEN = form.canvasToken.trim();
+  if (form.canvasToken.trim() || form.canvasUrl.trim()) {
+    updates.CANVAS_BASE_URL = canvasOrigin(form.canvasUrl.trim() || parseEnv(envText).CANVAS_BASE_URL || DEFAULT_CANVAS_URL);
+  }
 
   const merged = mergeEnvText(envText, updates);
   writeFileSync(ENV_PATH, merged, { mode: 0o600 });
   const values = parseEnv(merged);
-  const secrets = [values.OPENAI_API_KEY, values.PINECONE_API_KEY, values.AUTH_PASSWORD, values.AUTH_SECRET];
+  const secrets = [values.OPENAI_API_KEY, values.PINECONE_API_KEY, values.AUTH_PASSWORD, values.AUTH_SECRET, values.CANVAS_API_TOKEN];
   const indexName = values.PINECONE_INDEX || DEFAULT_INDEX;
 
   /** @type {{ label: string, status: 'ok' | 'fail' | 'skip', detail?: string, fix?: string }[]} */
@@ -113,7 +122,15 @@ async function save(form) {
   }
 
   const label = 'Your keys are on Vercel';
-  if (checks.some((check) => check.status === 'fail')) {
+  const coreFailed = checks.some((check) => check.status === 'fail');
+  if (values.CANVAS_API_TOKEN) {
+    const origin = canvasOrigin(values.CANVAS_BASE_URL || DEFAULT_CANVAS_URL);
+    const canvas = origin
+      ? await checkCanvasToken(origin, values.CANVAS_API_TOKEN)
+      : { ok: false, problem: 'Your Canvas address must start with https://.' };
+    checks.push(canvas.ok ? { label: 'Your Canvas token works', status: 'ok', detail: 'for “Sync from Canvas”' } : { label: 'Your Canvas token works', status: 'fail', fix: canvas.problem });
+  }
+  if (coreFailed) {
     checks.push({ label, status: 'skip', detail: 'sent once everything above works' });
   } else if (!existsSync(VERCEL_LINK)) {
     checks.push({ label, status: 'skip', detail: 'this folder isn’t linked to Vercel yet — your agent does that next' });
@@ -220,6 +237,17 @@ function page(nonce) {
     ${field('aiKey', 'OPENAI_API_KEY', 'AI key', 'Copy it from the site you picked above, or from where you saved it.')}
     ${field('pineconeKey', 'PINECONE_API_KEY', 'Pinecone key', 'The key Pinecone showed you when you signed up. Lost it? At <a href="https://app.pinecone.io" target="_blank" rel="noopener">app.pinecone.io</a>, click <strong>API keys</strong>, then <strong>+ API key</strong>, and copy the new key.')}
     ${field('password', 'AUTH_PASSWORD', 'Password for your site', 'You type this to sign in to your copilot, and you can share it with classmates. Use at least 8 characters, and don’t reuse a personal password.')}
+    <fieldset>
+      <legend>Canvas (optional): for “Sync from Canvas”</legend>
+      <p class="hint">Lets your copilot add your class files from Canvas by itself. In Canvas, open <strong>Account → Settings</strong>, click <strong>+ New Access Token</strong>, give it a name (for example <em>mba-copilot</em>), and copy the token. It works like your Canvas password: anyone who has it can act as you on Canvas, so paste it only here. Leave this blank if you don’t want Canvas sync.</p>
+      ${field('canvasToken', 'CANVAS_API_TOKEN', 'Canvas access token', 'Shown once by Canvas when you create it.')}
+      <div class="field">
+        <label for="canvasUrl">Canvas address</label>
+        <p class="hint" id="canvasUrl-hint">Columbia: ${DEFAULT_CANVAS_URL}. Leave blank to keep ${parseEnv(envText).CANVAS_BASE_URL ? 'the saved address' : 'this one'}.</p>
+        <div class="row"><input id="canvasUrl" name="canvasUrl" type="text" autocomplete="off" spellcheck="false" placeholder="${DEFAULT_CANVAS_URL}" aria-describedby="canvasUrl-hint canvasUrl-error"></div>
+        <p class="error" id="canvasUrl-error" role="alert"></p>
+      </div>
+    </fieldset>
     <button class="save" type="submit">Save and test my keys</button>
   </form>
   <p id="status" role="status" aria-live="polite"></p>
@@ -242,7 +270,7 @@ function page(nonce) {
       button.setAttribute('aria-pressed', String(!showing));
     });
   }
-  const fields = ['provider', 'aiKey', 'pineconeKey', 'password'];
+  const fields = ['provider', 'aiKey', 'pineconeKey', 'password', 'canvasToken', 'canvasUrl'];
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     for (const name of fields) document.getElementById(name + '-error').textContent = '';
@@ -254,6 +282,8 @@ function page(nonce) {
       aiKey: form.aiKey.value,
       pineconeKey: form.pineconeKey.value,
       password: form.password.value,
+      canvasToken: form.canvasToken.value,
+      canvasUrl: form.canvasUrl.value,
     };
     let result;
     try {
@@ -280,7 +310,7 @@ function page(nonce) {
       return;
     }
     if (result.busy) { statusLine.textContent = result.busy; return; }
-    form.aiKey.value = ''; form.pineconeKey.value = ''; form.password.value = '';
+    form.aiKey.value = ''; form.pineconeKey.value = ''; form.password.value = ''; form.canvasToken.value = '';
     for (const check of result.checks) {
       const item = document.createElement('li');
       const mark = document.createElement('span');
@@ -354,6 +384,8 @@ const server = createServer(async (req, res) => {
         aiKey: String(parsed.aiKey ?? ''),
         pineconeKey: String(parsed.pineconeKey ?? ''),
         password: String(parsed.password ?? ''),
+        canvasToken: String(parsed.canvasToken ?? ''),
+        canvasUrl: String(parsed.canvasUrl ?? ''),
       };
     } catch {
       return send(400, 'Bad JSON');
